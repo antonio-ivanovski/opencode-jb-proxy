@@ -1,21 +1,17 @@
-# Local runtime and secrets
-config.json
-config.*.json
-!config.example.json
-config.toml
+# Dependencies and build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Local logs and secrets
+*.log
+*.log.*
 token
 upstream.key
 *.key
 *.pem
-*.log
-proxy.log
-*.pid
-
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-venv/
+.env
+.env.*
 
 # OS / editors
 .DS_Store
