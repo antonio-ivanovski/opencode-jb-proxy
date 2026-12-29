@@ -30,6 +30,14 @@ export type Logger = (line: string) => void;
 
 export class BadRequest extends Error {}
 
+/** The local client went away (cancelled prompt or plugin cleanup); stop work and retries. */
+export class ClientAbort extends Error {
+  constructor() {
+    super("client closed request");
+    this.name = "ClientAbort";
+  }
+}
+
 export class UpstreamError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -88,6 +96,10 @@ export interface CompleteDeps {
   fetchImpl?: typeof fetch;
   sessionId?: string;
   log?: Logger;
+  /** Aborted when the local client disconnects or the plugin unloads. */
+  signal?: AbortSignal;
+  /** Cap on buffered upstream response bytes (default 64 MB). */
+  maxResponseBytes?: number;
 }
 
 export interface CompleteMeta {
@@ -159,6 +171,7 @@ export async function complete(
   let data: ChatResponse;
   let choice: ChatChoice;
   for (;;) {
+    if (deps.signal?.aborted) throw new ClientAbort();
     const payload: Record<string, unknown> = { ...payloadBase, messages: curMsgs };
     data = await upstreamChat(config, apiKey, payload, deps);
     calls++;
@@ -220,6 +233,59 @@ function hostnameOf(url: string): string {
   }
 }
 
+const MAX_UPSTREAM_RESPONSE_BYTES = 64 * 1024 * 1024;
+
+function combineSignals(timeout: AbortSignal, client?: AbortSignal): AbortSignal {
+  if (!client) return timeout;
+  const anySignal = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  if (typeof anySignal === "function") return anySignal.call(AbortSignal, [client, timeout]);
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (client.aborted || timeout.aborted) controller.abort();
+  else {
+    client.addEventListener("abort", abort, { once: true });
+    timeout.addEventListener("abort", abort, { once: true });
+  }
+  return controller.signal;
+}
+
+async function readResponseCapped(res: Response, limit: number): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      size += value.byteLength;
+      if (size > limit) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* ignore cancel errors */
+        }
+        throw new UpstreamError(502, "upstream response too large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* already released */
+    }
+  }
+  const merged = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
 export async function upstreamChat(
   config: ProxyConfig,
   apiKey: string,
@@ -243,6 +309,9 @@ export async function upstreamChat(
     }
   }
 
+  const timeoutSignal = AbortSignal.timeout(config.timeoutMs);
+  const signal = combineSignals(timeoutSignal, deps.signal);
+
   let res: Response;
   try {
     res = await fetchImpl(url, {
@@ -250,11 +319,12 @@ export async function upstreamChat(
       headers,
       body: JSON.stringify(payload),
       redirect: "manual",
-      signal: AbortSignal.timeout(config.timeoutMs),
+      signal,
     });
   } catch (err) {
+    if (deps.signal?.aborted) throw new ClientAbort();
     const name = (err as { name?: string } | null)?.name ?? "";
-    if (name === "TimeoutError" || name === "AbortError") {
+    if (timeoutSignal.aborted || name === "TimeoutError" || name === "AbortError") {
       throw new UpstreamError(504, "upstream timeout");
     }
     throw new UpstreamError(502, "upstream unreachable");
@@ -266,6 +336,7 @@ export async function upstreamChat(
     } catch {
       /* ignore body drain errors */
     }
+    if (deps.signal?.aborted) throw new ClientAbort();
     const code = res.status;
     const status = [400, 404, 413, 422, 429].includes(code) ? code : 502;
     throw new UpstreamError(status, `upstream HTTP ${code}`);
@@ -273,8 +344,11 @@ export async function upstreamChat(
 
   let raw: string;
   try {
-    raw = await res.text();
-  } catch {
+    raw = await readResponseCapped(res, deps.maxResponseBytes ?? MAX_UPSTREAM_RESPONSE_BYTES);
+  } catch (err) {
+    if (err instanceof UpstreamError) throw err;
+    if (deps.signal?.aborted) throw new ClientAbort();
+    if (timeoutSignal.aborted) throw new UpstreamError(504, "upstream timeout");
     throw new UpstreamError(502, "upstream unreachable");
   }
   const ctype = (res.headers.get("content-type") ?? "").toLowerCase();
@@ -336,7 +410,35 @@ function fail(
   sendJson(res, status, { error: { message, type, code: status } }, close);
 }
 
-function sendSse(res: ServerResponse, chat: ChatResponse, requestedModel: string): void {
+async function writeOut(res: ServerResponse, data: string): Promise<void> {
+  if (res.destroyed || res.writableEnded) throw new ClientAbort();
+  if (res.write(data)) return;
+  if (res.destroyed) throw new ClientAbort();
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      res.off("drain", onDrain);
+      res.off("close", onClose);
+      res.off("error", onError);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new ClientAbort());
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    res.once("drain", onDrain);
+    res.once("close", onClose);
+    res.once("error", onError);
+  });
+}
+
+async function sendSse(res: ServerResponse, chat: ChatResponse, requestedModel: string): Promise<void> {
   const choice = chat.choices[0]!;
   const msg = choice.message ?? {};
   const content = textOf(msg.content);
@@ -373,20 +475,22 @@ function sendSse(res: ServerResponse, chat: ChatResponse, requestedModel: string
     return "data: " + JSON.stringify(o) + "\n\n";
   };
 
-  res.write(chunk({ role: "assistant" }));
+  await writeOut(res, chunk({ role: "assistant" }));
   for (let i = 0; i < reasoning.length; i += 256) {
-    res.write(chunk({ reasoning_content: reasoning.slice(i, i + 256) }));
+    await writeOut(res, chunk({ reasoning_content: reasoning.slice(i, i + 256) }));
   }
   for (let i = 0; i < content.length; i += 256) {
-    res.write(chunk({ content: content.slice(i, i + 256) }));
+    await writeOut(res, chunk({ content: content.slice(i, i + 256) }));
   }
   let finish: string;
   if (toolCalls.length) {
-    toolCalls.forEach((tc, j) => {
+    for (let j = 0; j < toolCalls.length; j++) {
+      const tc = toolCalls[j];
       const fn = tc.function ?? {};
       const args =
         typeof fn.arguments === "string" ? fn.arguments : fn.arguments == null ? "" : JSON.stringify(fn.arguments);
-      res.write(
+      await writeOut(
+        res,
         chunk({
           tool_calls: [
             {
@@ -398,15 +502,15 @@ function sendSse(res: ServerResponse, chat: ChatResponse, requestedModel: string
           ],
         }),
       );
-    });
+    }
     finish = "tool_calls";
   } else {
     finish = choice.finish_reason || "stop";
   }
   const usage = chat.usage && Object.keys(chat.usage).length ? chat.usage : undefined;
-  res.write(chunk({}, finish, usage));
-  res.write("data: [DONE]\n\n");
-  res.end();
+  await writeOut(res, chunk({}, finish, usage));
+  await writeOut(res, "data: [DONE]\n\n");
+  if (!res.writableEnded) res.end();
 }
 
 export interface ProxyServerOptions {
@@ -418,6 +522,10 @@ export interface ProxyServerOptions {
   port?: number;
   log?: Logger;
   fetchImpl?: typeof fetch;
+  /** Body-receive deadline for local requests (default 120 s). */
+  bodyReadTimeoutMs?: number;
+  /** Cap on buffered upstream response bytes (default 64 MB). */
+  maxResponseBytes?: number;
 }
 
 export interface ProxyServer {
@@ -438,6 +546,8 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Pro
   const { config, apiKey, systemPrompt, log } = options;
   const token = options.token || randomBytes(32).toString("base64url");
   const state = { port: 0 };
+  const BODY_READ_TIMEOUT_MS = options.bodyReadTimeoutMs ?? 120_000;
+  const activeControllers = new Set<AbortController>();
 
   const clientOk = (req: IncomingMessage, res: ServerResponse): boolean => {
     const host = (readHeaderString(req, "host") || "").trim().toLowerCase();
@@ -549,17 +659,30 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Pro
       const chunks: Buffer[] = [];
       let size = 0;
       let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (value: Buffer | null) => {
         if (done) return;
         done = true;
+        if (timer !== undefined) clearTimeout(timer);
         resolve(value);
       };
+      timer = setTimeout(() => {
+        if (done) return;
+        finish(null);
+        if (!res.headersSent && !res.destroyed) {
+          res.once("finish", () => req.destroy());
+          fail(res, 408, "request body timeout");
+        } else {
+          req.destroy();
+        }
+      }, BODY_READ_TIMEOUT_MS);
+      timer.unref?.();
       req.on("data", (c: Buffer) => {
         size += c.length;
         if (size > config.maxBodyBytes) {
           chunks.length = 0;
           finish(null);
-          fail(res, 413, "request body too large");
+          if (!res.headersSent) fail(res, 413, "request body too large");
           req.resume();
           return;
         }
@@ -570,7 +693,7 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Pro
       req.on("aborted", () => finish(null));
     });
     if (body === null) {
-      if (!res.headersSent) fail(res, 400, "request body could not be read");
+      if (!res.headersSent && !res.destroyed) fail(res, 400, "request body could not be read");
       return;
     }
     const payload = readJson(req, res, body);
@@ -584,6 +707,13 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Pro
     const sessionId = readHeaderString(req, "x-opencode-session") || readHeaderString(req, "x-session-id") || undefined;
     const stream = Boolean(payload.stream);
     const requestedModel = String(payload.model || config.upstreamModel || "model").replace(/[\r\n]+/g, " ");
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    res.on("close", onClose);
+    activeControllers.add(controller);
+    if (res.destroyed) controller.abort();
     let chat: ChatResponse;
     let meta: CompleteMeta;
     try {
@@ -591,10 +721,17 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Pro
         fetchImpl: options.fetchImpl,
         sessionId,
         log,
+        signal: controller.signal,
+        maxResponseBytes: options.maxResponseBytes,
       });
       chat = result.data;
       meta = result.meta;
     } catch (err) {
+      if (err instanceof ClientAbort) {
+        log?.("client closed request before completion");
+        if (!res.writableEnded && !res.destroyed) res.destroy();
+        return;
+      }
       if (err instanceof BadRequest) {
         fail(res, 400, err.message, { close: false });
         return;
@@ -612,6 +749,9 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Pro
       log?.(`request failed: internal error`);
       fail(res, 500, "internal proxy error", { close: false });
       return;
+    } finally {
+      activeControllers.delete(controller);
+      res.off("close", onClose);
     }
     const usage = (chat.usage ?? {}) as Record<string, unknown>;
     log?.(
@@ -623,8 +763,9 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Pro
       return;
     }
     try {
-      sendSse(res, chat, requestedModel);
-    } catch {
+      await sendSse(res, chat, requestedModel);
+    } catch (err) {
+      if (!(err instanceof ClientAbort)) log?.("response stream failed");
       res.destroy();
     }
   };
@@ -635,8 +776,6 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Pro
       else res.destroy();
     });
   });
-  // The proxy only ever buffers full responses; long-running tool calls can idle for a while.
-  server.requestTimeout = 0;
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -653,6 +792,8 @@ export async function startProxyServer(options: ProxyServerOptions): Promise<Pro
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    for (const controller of activeControllers) controller.abort();
+    activeControllers.clear();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
       const closer = (server as unknown as { closeAllConnections?: () => void }).closeAllConnections;

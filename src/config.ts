@@ -167,6 +167,15 @@ function asFiniteNumber(value: unknown, name: string, fallback: number): number 
   return n;
 }
 
+const SAFE_ID_RE = /^[^/#\s]+$/;
+
+function assertSafeID(value: string, name: string): string {
+  if (!SAFE_ID_RE.test(value)) {
+    throw new ConfigError(`${name} must not contain "/", "#" or whitespace`);
+  }
+  return value;
+}
+
 export function normalizeBaseURL(raw: string): string {
   let url: URL;
   try {
@@ -179,6 +188,7 @@ export function normalizeBaseURL(raw: string): string {
     throw new ConfigError("baseURL must use https (http is allowed only for loopback)");
   }
   if (url.username || url.password) throw new ConfigError("baseURL must not include credentials");
+  if (url.search || url.hash) throw new ConfigError("baseURL must not include a query string or fragment");
   return raw.replace(/\/+$/, "");
 }
 
@@ -195,10 +205,10 @@ export function normalizeOptions(options: Record<string, unknown> | null | undef
 
   let modelID: string;
   if (o.modelID !== undefined) {
-    modelID = asTrimmedString(o.modelID, "modelID");
+    modelID = assertSafeID(asTrimmedString(o.modelID, "modelID"), "modelID");
   } else if (o.model !== undefined) {
     modelID = (upstreamModel ?? DEFAULT_MODEL_ID).split("/").pop() || DEFAULT_MODEL_ID;
-    if (!/^[A-Za-z0-9._:-]+$/.test(modelID)) throw new ConfigError("modelID must be a simple id (set modelID explicitly)");
+    assertSafeID(modelID, "derived modelID");
   } else {
     modelID = DEFAULT_MODEL_ID;
   }
@@ -234,7 +244,9 @@ export function normalizeOptions(options: Record<string, unknown> | null | undef
   let reasoningEfforts: string[];
   if (o.reasoningEfforts === false) reasoningEfforts = [];
   else if (Array.isArray(o.reasoningEfforts)) {
-    reasoningEfforts = o.reasoningEfforts.filter((s): s is string => typeof s === "string" && s.length > 0);
+    reasoningEfforts = o.reasoningEfforts
+      .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      .map((s) => assertSafeID(s.trim(), "reasoningEfforts entry"));
   } else reasoningEfforts = [...DEFAULT_REASONING_EFFORTS];
 
   let credential: string | false;
@@ -255,7 +267,7 @@ export function normalizeOptions(options: Record<string, unknown> | null | undef
   }
 
   return {
-    providerID: asTrimmedString(o.providerID, "providerID", DEFAULT_PROVIDER_ID),
+    providerID: assertSafeID(asTrimmedString(o.providerID, "providerID", DEFAULT_PROVIDER_ID), "providerID"),
     providerName:
       typeof o.providerName === "string" && o.providerName.trim() ? o.providerName.trim() : DEFAULT_PROVIDER_NAME,
     modelID,

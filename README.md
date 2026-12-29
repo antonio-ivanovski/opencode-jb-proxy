@@ -135,20 +135,20 @@ More examples are in [`examples/opencode.jsonc`](examples/opencode.jsonc).
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `baseURL` | `https://ai-gateway.vercel.sh/v1` | Upstream OpenAI-compatible base URL. Must be `https` (loopback `http` is allowed for tests). |
+| `baseURL` | `https://ai-gateway.vercel.sh/v1` | Upstream OpenAI-compatible base URL. Must be `https`, without a query string, fragment or embedded credentials (loopback `http` is allowed for tests). |
 | `model` | `deepseek/deepseek-v4.1-flash` | Upstream model id sent to the gateway. `null` forwards the model requested by the client. |
 | `apiKey` | unset | Upstream API key. Overrides env and OpenCode credentials. |
 | `apiKeyEnv` | `["AI_GATEWAY_API_KEY", "VERCEL_AI_GATEWAY_KEY"]` | Env var name, or list of names, checked in order. |
 | `credential` | `"vercel"` | OpenCode integration id whose active API-key credential is reused when no key is set. `false` disables. |
 | `headers` | `{}` | Extra headers sent upstream. |
 | `timeout` | `600` | Upstream request timeout in seconds. |
-| `providerID` | `"jb"` | Provider id registered in OpenCode. |
+| `providerID` | `"jb"` | Provider id registered in OpenCode. Must not contain `/`, `#` or whitespace; setup fails with a clear error if that provider id is already registered by another provider or plugin instance, so set a unique id (or remove the duplicate entry). |
 | `providerName` | `"JB Proxy"` | Provider display name. |
-| `modelID` | derived from `model` | Local model id under the provider (default `deepseek-v4.1-flash`; for a custom `model: "org/foo"` it becomes `foo`). |
+| `modelID` | derived from `model` | Local model id under the provider (default `deepseek-v4.1-flash`; for a custom `model: "org/foo"` it becomes `foo`). Must not contain `/`, `#` or whitespace. |
 | `modelName` | derived | Display name (`DeepSeek V4.1 Flash (JB)` for the default model, otherwise `<modelID> (JB)`). |
 | `contextLimit` | `1048576` | Context window advertised to OpenCode. |
 | `outputLimit` | `32768` | Max output tokens advertised to OpenCode. |
-| `reasoningEfforts` | `["none", "low", "high", "max"]` | `#variant` reasoning efforts exposed in OpenCode; `false` or `[]` disables variants. |
+| `reasoningEfforts` | `["none", "low", "high", "max"]` | `#variant` reasoning efforts exposed in OpenCode; `false` or `[]` disables variants. Entries must not contain `/`, `#` or whitespace. |
 
 Using another gateway registers the same `jb` provider with a model named after the upstream
 model:
@@ -267,7 +267,13 @@ Logs include model ids, call/retry counts, token usage, key source (`options.api
 - **Host check / no browser access**: requests must carry a loopback `Host` header and no `Origin`;
   `OPTIONS` is rejected, blocking DNS-rebinding and drive-by browser requests.
 - **Strict input handling**: JSON `Content-Type` only, `Content-Length` required, body size cap,
-  no request or response body logging.
+  a 120 s body-receive deadline for trickling clients, a 64 MB cap on buffered upstream responses,
+  and no request or response body logging.
+- **Cancellation**: aborting a prompt (or unloading the plugin) aborts the in-flight upstream
+  request and stops remaining retries, so no upstream quota is spent after the client is gone.
+  The provider is registered without a fixed client-side header timeout because the proxy may
+  legitimately spend several upstream calls before responding; each upstream call has its own
+  600 s timeout.
 - **No redirects**: upstream redirects are surfaced as errors, so the upstream key is never
   forwarded to another host. The base URL must be `https` (loopback `http` only for tests).
 - **Generic errors**: upstream error bodies are discarded; clients receive only a status category
@@ -297,7 +303,7 @@ Logs include model ids, call/retry counts, token usage, key source (`options.api
 
 ```sh
 bun install
-bun test          # 83 tests (heuristics, retry pipeline, HTTP guards, config, plugin wiring)
+bun test          # 91 tests (heuristics, retry pipeline, HTTP guards, cancellation, config, plugin wiring)
 bun run typecheck # tsc --noEmit
 bun run check     # typecheck + tests
 ```

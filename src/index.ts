@@ -14,7 +14,6 @@ import { startProxyServer, type Logger, type ProxyServer } from "./proxy.js";
 
 export const PLUGIN_ID = "opencode-jb-proxy";
 const BUNDLED_PROMPT = new URL("../prompt.md", import.meta.url);
-const DEFAULT_HEADER_TIMEOUT_MS = 900_000;
 
 export function loadSystemPrompt(options: ResolvedOptions): { text: string; warning?: string } {
   if (options.systemPrompt === false) return { text: "" };
@@ -111,19 +110,28 @@ export async function registerProvider(
     activation: "enabled",
     package: "@opencode/ai/providers/openai-compatible",
     settings: {
+      // The proxy buffers upstream calls and may retry several times, so a fixed client-side
+      // header timeout would abort valid requests. Upstream calls have their own per-call
+      // timeout, and client cancellation is propagated to them.
       baseURL: server.url,
       apiKey: server.token,
-      headerTimeout: DEFAULT_HEADER_TIMEOUT_MS,
-      chunkTimeout: DEFAULT_HEADER_TIMEOUT_MS,
+      headerTimeout: false,
+      chunkTimeout: false,
     },
   };
 
   await ctx.provider.transform((editor) => {
+    if (editor.get(providerID)) {
+      throw new ConfigError(
+        `provider id "${options.providerID}" is already registered; set options.providerID to a unique id`,
+      );
+    }
     editor.add({ info: provider as never, models: [model as never] });
   });
 }
 
 interface ProviderEditorLike {
+  get(providerID: string): unknown;
   add(input: { info: unknown; models: unknown[] }): void;
 }
 

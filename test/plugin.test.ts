@@ -6,6 +6,22 @@ import { normalizeOptions, toProxyConfig } from "../src/config.js";
 import plugin, { PLUGIN_ID, loadSystemPrompt, registerProvider, resolveApiKey } from "../src/index.js";
 import { startProxyServer } from "../src/proxy.js";
 
+function fakeProvider(added: Array<{ info: any; models: any[] }>, existing: Record<string, unknown> = {}) {
+  return {
+    async transform(
+      cb: (editor: {
+        get(id: string): unknown;
+        add(input: { info: any; models: any[] }): void;
+      }) => void,
+    ) {
+      cb({
+        get: (id) => existing[id],
+        add: (input) => added.push(input),
+      });
+    },
+  };
+}
+
 const PROMPT_FILE = new URL("../prompt.md", import.meta.url);
 
 describe("loadSystemPrompt", () => {
@@ -121,17 +137,7 @@ describe("resolveApiKey", () => {
 describe("registerProvider", () => {
   test("adds a separate openai-compatible provider pointing at the local proxy", async () => {
     const added: Array<{ info: any; models: any[] }> = [];
-    const ctx = {
-      provider: {
-        async transform(cb: (editor: { add(input: { info: any; models: any[] }): void }) => void) {
-          cb({
-            add(input) {
-              added.push(input);
-            },
-          });
-        },
-      },
-    };
+    const ctx = { provider: fakeProvider(added) };
     const options = normalizeOptions({});
     await registerProvider(ctx, options, { url: "http://127.0.0.1:43210/v1", token: "local-token" });
     expect(added.length).toBe(1);
@@ -143,8 +149,8 @@ describe("registerProvider", () => {
     expect(info.settings).toEqual({
       baseURL: "http://127.0.0.1:43210/v1",
       apiKey: "local-token",
-      headerTimeout: 900_000,
-      chunkTimeout: 900_000,
+      headerTimeout: false,
+      chunkTimeout: false,
     });
     expect(models.length).toBe(1);
     const model = models[0];
@@ -165,13 +171,7 @@ describe("registerProvider", () => {
 
   test("respects provider/model overrides, null upstream model and disabled variants", async () => {
     const added: Array<{ info: any; models: any[] }> = [];
-    const ctx = {
-      provider: {
-        async transform(cb: (editor: { add(input: { info: any; models: any[] }): void }) => void) {
-          cb({ add: (input) => added.push(input) });
-        },
-      },
-    };
+    const ctx = { provider: fakeProvider(added) };
     await registerProvider(
       ctx,
       normalizeOptions({ providerID: "x", providerName: "X Proxy", modelID: "m1", model: null, reasoningEfforts: false }),
@@ -182,6 +182,15 @@ describe("registerProvider", () => {
     expect(added[0].models[0].id).toBe("m1");
     expect(added[0].models[0].modelID).toBe("m1");
     expect(added[0].models[0].variants).toEqual([]);
+  });
+
+  test("fails clearly instead of overwriting an existing provider with the same id", async () => {
+    const added: Array<{ info: any; models: any[] }> = [];
+    const ctx = { provider: fakeProvider(added, { jb: { id: "jb", name: "Someone else's provider" } }) };
+    await expect(
+      registerProvider(ctx, normalizeOptions({}), { url: "http://127.0.0.1:43210/v1", token: "t" }),
+    ).rejects.toThrow('provider id "jb" is already registered');
+    expect(added.length).toBe(0);
   });
 });
 
@@ -206,11 +215,7 @@ describe("plugin setup", () => {
           },
         },
       },
-      provider: {
-        async transform(cb: (editor: { add(input: { info: any; models: any[] }): void }) => void) {
-          cb({ add: (input) => added.push(input) });
-        },
-      },
+      provider: fakeProvider(added),
     };
     try {
       const cleanup = await (plugin as any).setup(ctx);
@@ -255,11 +260,7 @@ describe("plugin setup", () => {
           },
         },
       },
-      provider: {
-        async transform(cb: (editor: { add(input: { info: any; models: any[] }): void }) => void) {
-          cb({ add: (input) => added.push(input) });
-        },
-      },
+      provider: fakeProvider(added),
     };
     try {
       const cleanup = await (plugin as any).setup(ctx);

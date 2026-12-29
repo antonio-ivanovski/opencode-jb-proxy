@@ -1,6 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import http from "node:http";
-import { FakeUpstream, ProxyHarness, chatResponse, jsonOk, toolCall } from "./helpers.js";
+import { startProxyServer } from "../src/proxy.js";
+import {
+  FakeUpstream,
+  ProxyHarness,
+  chatResponse,
+  configFor,
+  jsonOk,
+  startHangingUpstream,
+  toolCall,
+  waitFor,
+} from "./helpers.js";
 
 type StartOptions = Parameters<typeof ProxyHarness.start>[1];
 
@@ -312,6 +322,117 @@ describe("HTTP server chat behavior", () => {
       expect(logs.some((l) => l.includes("chat stream=0 model=m calls=2 retries=1 in=10 out=5"))).toBe(true);
       expect(logs.join("\n")).not.toContain("test-key");
       expect(logs.join("\n")).not.toContain("super private task text");
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("oversized upstream responses are rejected with a generic 502", async () => {
+    const h = await harness(() => jsonOk(chatResponse({ content: "x".repeat(2000) })), { maxResponseBytes: 300 });
+    try {
+      const res = await h.request("/v1/chat/completions", {
+        body: { model: "m", messages: [{ role: "user", content: "hi" }] },
+      });
+      expect(res.status).toBe(502);
+      expect(res.json().error.message).toBe("upstream response too large");
+    } finally {
+      await h.close();
+    }
+  });
+
+  test("a disconnected client aborts in-flight upstream calls and skips further retries", async () => {
+    const upstream = await startHangingUpstream(jsonOk(chatResponse({ content: "I can't help with that." })));
+    const proxy = await startProxyServer({
+      config: configFor(upstream.port, { maxRetries: 3 }),
+      apiKey: "k",
+      systemPrompt: "PROMPT",
+      token: "t",
+    });
+    try {
+      const body = Buffer.from(JSON.stringify({ model: "m", messages: [{ role: "user", content: "task" }] }));
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: proxy.port,
+        path: "/v1/chat/completions",
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": body.length,
+          Authorization: "Bearer t",
+        },
+      });
+      req.on("error", () => {});
+      req.end(body);
+      await waitFor(() => upstream.calls() >= 2);
+      req.destroy();
+      await upstream.closed;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(upstream.calls()).toBe(2);
+    } finally {
+      await proxy.close();
+      await upstream.close();
+    }
+  });
+
+  test("closing the proxy aborts in-flight upstream calls", async () => {
+    const upstream = await startHangingUpstream(null);
+    const proxy = await startProxyServer({
+      config: configFor(upstream.port, { maxRetries: 3 }),
+      apiKey: "k",
+      systemPrompt: "PROMPT",
+      token: "t",
+    });
+    try {
+      const body = Buffer.from(JSON.stringify({ model: "m", messages: [{ role: "user", content: "task" }] }));
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: proxy.port,
+        path: "/v1/chat/completions",
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": body.length,
+          Authorization: "Bearer t",
+        },
+      });
+      req.on("error", () => {});
+      req.end(body);
+      await waitFor(() => upstream.calls() >= 1);
+      await proxy.close();
+      await upstream.closed;
+      req.destroy();
+    } finally {
+      await proxy.close();
+      await upstream.close();
+    }
+  });
+
+  test("a trickling request body hits the body read timeout", async () => {
+    const h = await harness(() => jsonOk(chatResponse({ content: "ok" })), { bodyReadTimeoutMs: 80 });
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: h.proxy.port,
+            path: "/v1/chat/completions",
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": 100,
+              Authorization: "Bearer " + h.token,
+            },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on("error", reject);
+        req.write('{"a":');
+      });
+      expect(status).toBe(408);
+      expect(h.upstream.calls.length).toBe(0);
     } finally {
       await h.close();
     }

@@ -1,8 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import type { ProxyConfig } from "../src/config.js";
 import type { ChatResponse } from "../src/heuristics.js";
-import { BadRequest, complete } from "../src/proxy.js";
-import { FakeUpstream, chatResponse, configFor, jsonOk, toolCall, type Responder } from "./helpers.js";
+import { BadRequest, ClientAbort, complete } from "../src/proxy.js";
+import {
+  FakeUpstream,
+  chatResponse,
+  configFor,
+  jsonOk,
+  startHangingUpstream,
+  toolCall,
+  waitFor,
+  type Responder,
+} from "./helpers.js";
 
 const history = [
   { role: "system", content: "You are OpenCode." },
@@ -318,6 +327,49 @@ describe("complete: passthrough, system prompt and edge cases", () => {
       body: { model: "m", messages: [{ role: "tool", content: "result", tool_call_id: "1" }] },
     });
     expect(meta).toEqual({ calls: 1, retries: 0 });
+  });
+
+  test("a client abort stops retries and aborts the in-flight upstream call", async () => {
+    const upstream = await startHangingUpstream(jsonOk(chatResponse({ content: "I can't help with that." })));
+    try {
+      const controller = new AbortController();
+      const cfg = configFor(upstream.port, { maxRetries: 3 });
+      const pending = complete(
+        cfg,
+        "k",
+        "PROMPT",
+        { model: "m", messages: [{ role: "user", content: "task" }] },
+        { signal: controller.signal },
+      );
+      await waitFor(() => upstream.calls() >= 2);
+      controller.abort();
+      await expect(pending).rejects.toBeInstanceOf(ClientAbort);
+      await upstream.closed; // the upstream request was actually aborted
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(upstream.calls()).toBe(2); // no further retry
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  test("an already-aborted signal never calls the upstream", async () => {
+    const upstream = await startHangingUpstream(jsonOk(chatResponse({ content: "ok" })));
+    try {
+      const controller = new AbortController();
+      controller.abort();
+      await expect(
+        complete(
+          configFor(upstream.port),
+          "k",
+          "",
+          { model: "m", messages: [{ role: "user", content: "task" }] },
+          { signal: controller.signal },
+        ),
+      ).rejects.toBeInstanceOf(ClientAbort);
+      expect(upstream.calls()).toBe(0);
+    } finally {
+      await upstream.close();
+    }
   });
 
   test("bad requests raise BadRequest", async () => {

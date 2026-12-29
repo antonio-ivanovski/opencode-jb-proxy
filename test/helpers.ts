@@ -102,10 +102,72 @@ export class FakeUpstream {
 }
 
 export function configFor(upstreamPort: number, overrides: Partial<ProxyConfig> = {}): ProxyConfig {
-  const base = toProxyConfig(
-    normalizeOptions({ baseURL: `http://127.0.0.1:${upstreamPort}/v1`, model: null } satisfies PluginOptions),
-  );
-  return { ...base, ...overrides };
+  const resp = normalizeOptions({ baseURL: `http://127.0.0.1:${upstreamPort}/v1`, model: null } satisfies PluginOptions);
+  return { ...toProxyConfig(resp), ...overrides };
+}
+
+export interface HangingUpstream {
+  port: number;
+  calls: () => number;
+  /** Resolves when the client (proxy) disconnects from an unanswered request. */
+  closed: Promise<void>;
+  close(): Promise<void>;
+}
+
+/**
+ * Upstream that replies to the first request with `firstReply` (when provided) and then accepts
+ * requests without answering, keeping the response open until the client disconnects.
+ */
+export async function startHangingUpstream(firstReply: UpstreamReply | null): Promise<HangingUpstream> {
+  let calls = 0;
+  let closedOnce = false;
+  let markClosed!: () => void;
+  const closed = new Promise<void>((resolve) => {
+    markClosed = () => {
+      if (closedOnce) return;
+      closedOnce = true;
+      resolve();
+    };
+  });
+  const server = http.createServer((req, res) => {
+    calls++;
+    req.resume();
+    if (calls === 1 && firstReply) {
+      const body = Buffer.isBuffer(firstReply.body)
+        ? firstReply.body
+        : typeof firstReply.body === "string"
+          ? Buffer.from(firstReply.body)
+          : Buffer.from(JSON.stringify(firstReply.body));
+      res.writeHead(firstReply.status, { ...(firstReply.headers ?? {}), "Content-Length": body.length });
+      res.end(body);
+      return;
+    }
+    res.on("close", markClosed);
+    req.on("aborted", markClosed);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  return {
+    port,
+    calls: () => calls,
+    closed,
+    close: async () => {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        const closer = (server as unknown as { closeAllConnections?: () => void }).closeAllConnections;
+        if (typeof closer === "function") closer.call(server);
+      });
+    },
+  };
+}
+
+export async function waitFor(condition: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("waitFor timed out");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 export interface HttpResult {
@@ -123,6 +185,8 @@ export interface HarnessOptions {
   maxBodyBytes?: number;
   token?: string;
   log?: Logger;
+  bodyReadTimeoutMs?: number;
+  maxResponseBytes?: number;
 }
 
 /** Local proxy server wired to a FakeUpstream. */
@@ -154,6 +218,8 @@ export class ProxyHarness {
       systemPrompt: options.systemPrompt ?? "PROMPT",
       token,
       log: options.log,
+      bodyReadTimeoutMs: options.bodyReadTimeoutMs,
+      maxResponseBytes: options.maxResponseBytes,
     });
     return new ProxyHarness(proxy, upstream, cfg, token);
   }

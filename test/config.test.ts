@@ -68,6 +68,8 @@ describe("normalizeBaseURL", () => {
       "ftp://example.com/v1",
       "not a url",
       "https://user:pass@example.com/v1",
+      "https://gateway.example.com/v1?api_key=SECRET",
+      "https://gateway.example.com/v1#frag",
     ]) {
       expect(() => normalizeBaseURL(url)).toThrow(ConfigError);
     }
@@ -93,6 +95,22 @@ describe("normalizeOptions validation and overrides", () => {
   test("rejects a derived model id containing unsafe characters", () => {
     expect(() => normalizeOptions({ model: "org/model with spaces" })).toThrow(ConfigError);
     expect(normalizeOptions({ model: "org/model with spaces", modelID: "safe-id" }).modelID).toBe("safe-id");
+  });
+
+  test("rejects explicit provider, model and variant ids that would break model references", () => {
+    for (const options of [
+      { providerID: "bad/id" },
+      { providerID: "bad id" },
+      { modelID: "a/b" },
+      { modelID: "a#b" },
+      { model: "org/model with spaces" },
+      { reasoningEfforts: ["#low" as unknown as string] },
+      { reasoningEfforts: ["low effort"] },
+    ]) {
+      expect(() => normalizeOptions(options)).toThrow(ConfigError);
+    }
+    // Characters that are valid in OpenCode references remain allowed.
+    expect(normalizeOptions({ providerID: "my.jb-proxy:v2", modelID: "llama-4@latest" }).modelID).toBe("llama-4@latest");
   });
 
   test("model: null forwards the client's model", () => {
