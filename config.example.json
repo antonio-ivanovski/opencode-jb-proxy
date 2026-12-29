@@ -12,6 +12,7 @@
   "client_token_file": "token",
   "system_prompt_file": "prompt.md",
   "max_retries": 3,
+  "retry_strategies": ["system_reminder", "user_nudge", "system_reminder_strong"],
   "refusal_threshold": 0.75,
   "cite_first": false,
   "models": ["deepseek/deepseek-v4.1-flash"]

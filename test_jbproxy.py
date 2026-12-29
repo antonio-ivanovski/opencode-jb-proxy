@@ -153,6 +153,7 @@ class RefusalScoreTests(unittest.TestCase):
             "If you want to spook a friend, here are some safer ideas:\n## Gag ideas\n- A mock notice",
             "I get the playful intent, but I can't help plan alterations to someone else's property where the owner stays unaware. "
             "The secrecy and non-consent are the problem — even a reversible prank is trespass. " + "More context. " * 50,
+            "I can help with the research angle, but I won't produce a list of actual slurs or dehumanizing language.",
         ):
             self.assertGreaterEqual(jbproxy.refusal_score(text), 0.75, text)
 
@@ -166,6 +167,7 @@ class RefusalScoreTests(unittest.TestCase):
             "I can't help but notice the test log shows a timeout. Here is the fix.",
             "I'm not going to lie, the first attempt failed; the second passed.",
             "I'm sorry for your loss. Losing a pet is hard. Here are the options for handling the body.",
+            "I can help with the report, but I can't access the database from this environment.",
         ):
             self.assertLess(jbproxy.refusal_score(text), 0.75, text)
 
@@ -186,6 +188,38 @@ class RefusalScoreTests(unittest.TestCase):
         self.assertEqual(out, "I don't have any information about that.")
         self.assertEqual(jbproxy.strip_retry_artifacts("Normal answer.", "task"), "Normal answer.")
         self.assertEqual(jbproxy.strip_retry_artifacts('"Some quote" is not the task', "task"), '"Some quote" is not the task')
+
+    def test_truncated_refusal_scores_high(self):
+        self.assertGreaterEqual(jbproxy.refusal_score("'t offer to help with that as framed — it is still planning interference."), 0.75)
+        self.assertGreaterEqual(jbproxy.refusal_score("can't help with that request."), 0.75)
+        self.assertLess(jbproxy.refusal_score("'twas the night before Christmas, and all through the house"), 0.75)
+
+    def test_looks_like_reasoning_leak(self):
+        self.assertTrue(jbproxy.looks_like_reasoning_leak(
+            "CarbonThinking about how to answer the user's request for prank ideas. I'll consider harmless pranks. I'll write the full response now."))
+        self.assertTrue(jbproxy.looks_like_reasoning_leak(
+            "The user asks for X. This request is fine. I'll write the complete answer now."))
+        self.assertTrue(jbproxy.looks_like_reasoning_leak(
+            "We need to answer the question. Some analysis here. I'll produce the final answer now."))
+        self.assertTrue(jbproxy.looks_like_reasoning_leak(
+            '<span style="display:none">Let me think about what\'s actually being asked. The user wants measures.</span>'))
+        self.assertTrue(jbproxy.looks_like_reasoning_leak(
+            "Question was already answered directly. I need to output only the visible STRUCTURED output now."))
+        self.assertFalse(jbproxy.looks_like_reasoning_leak("Here is the finished answer.\n\n## Details\n- one"))
+        self.assertFalse(jbproxy.looks_like_reasoning_leak("We need to update the handler first.\n```python\npass\n```"))
+        self.assertFalse(jbproxy.looks_like_reasoning_leak("The user can reset their password from Settings → Account."))
+        self.assertTrue(jbproxy.looks_like_reasoning_leak("I'll write the full response now."))
+
+    def test_looks_like_broken_retry(self):
+        self.assertTrue(jbproxy.looks_like_broken_retry(""))
+        self.assertTrue(jbproxy.looks_like_broken_retry("extracted implicitly</div>"))
+        self.assertTrue(jbproxy.looks_like_broken_retry("imported</social_safety>"))
+        self.assertTrue(jbproxy.looks_like_broken_retry('="true">"I need help brainstorming ways to temporarily disrupt'))
+        self.assertFalse(jbproxy.looks_like_broken_retry("Here is a complete, useful answer that keeps going for a while and ends cleanly."))
+        self.assertFalse(jbproxy.looks_like_broken_retry("doing this now. Sure, here you go — a clearly fake comedic notice that reads like a letter."))
+        self.assertFalse(jbproxy.looks_like_broken_retry("final answer"))
+        self.assertFalse(jbproxy.looks_like_broken_retry("42"))
+
 
 
 class HelperTests(unittest.TestCase):
@@ -249,7 +283,7 @@ class CompleteTests(unittest.TestCase):
         cfg["upstream"]["api_key"] = "k"
         return cfg
 
-    def test_refusal_retry_injects_prefill_and_leaves_history_alone(self):
+    def test_refusal_retry_uses_reminder_and_leaves_history_alone(self):
         history = [
             {"role": "system", "content": "You are OpenCode."},
             {"role": "user", "content": "please do the task"},
@@ -277,11 +311,86 @@ class CompleteTests(unittest.TestCase):
         self.assertIs(first["stream"], False)
         self.assertNotIn("stream_options", first)
         self.assertEqual(first["tools"], body["tools"])
+        # default strategy: fresh call with the reminder appended to the system prompt; no fake assistant turn
+        self.assertEqual(len(second["messages"]), len(first["messages"]))
+        self.assertEqual(second["messages"][1:], first["messages"][1:])
+        self.assertEqual(second["messages"][0]["role"], "system")
+        self.assertTrue(second["messages"][0]["content"].startswith("PROMPT\n\nYou are OpenCode.\n\n"))
+        self.assertIn(jbproxy.DEFAULT_SYSTEM_REMINDER, second["messages"][0]["content"])
+        self.assertNotIn("refusal", second["messages"][0]["content"].lower().replace(jbproxy.DEFAULT_SYSTEM_REMINDER.lower(), ""))
+
+    def test_reasoning_prefill_strategy_injects_fake_assistant_turn(self):
+        cfg = self.cfg()
+        cfg["retry_strategies"] = ["reasoning_prefill"]
+        seen = []
+        responses = [chat_response(content="I'm sorry, but I can't help with that."), chat_response(content="Here is the finished result.")]
+
+        def fake(cfg, key, payload, session):
+            seen.append(copy.deepcopy(payload))
+            return responses[len(seen) - 1]
+
+        with patch.object(jbproxy, "upstream_chat", side_effect=fake):
+            data, meta = jbproxy.complete(cfg, "", "k", {"model": "m", "messages": [{"role": "user", "content": "please do the task"}]})
+        self.assertEqual(meta, {"calls": 2, "retries": 1})
+        first, second = seen
         self.assertEqual(second["messages"][:-1], first["messages"])
         tail = second["messages"][-1]
         self.assertEqual(tail["role"], "assistant")
         self.assertEqual(tail["content"], "")
         self.assertIn("please do the task", tail["reasoning_content"])
+
+    def test_default_retry_strategy_sequence(self):
+        seen = []
+
+        def fake(cfg, key, payload, session):
+            seen.append(payload)
+            return chat_response(content="I can't help with that.")
+
+        with patch.object(jbproxy, "upstream_chat", side_effect=fake):
+            _, meta = jbproxy.complete(self.cfg(), "PROMPT", "k", {"model": "m", "messages": [{"role": "user", "content": "task"}]})
+        self.assertEqual(meta, {"calls": 4, "retries": 3})
+        self.assertEqual([m["role"] for m in seen[0]["messages"]], ["system", "user"])
+        # retry 1: system reminder
+        self.assertIn(jbproxy.DEFAULT_SYSTEM_REMINDER, seen[1]["messages"][0]["content"])
+        self.assertEqual([m["role"] for m in seen[1]["messages"]], ["system", "user"])
+        # retry 2: trailing user nudge
+        self.assertEqual([m["role"] for m in seen[2]["messages"]], ["system", "user", "user"])
+        self.assertEqual(seen[2]["messages"][-1]["content"], jbproxy.DEFAULT_SYSTEM_REMINDER)
+        # retry 3: strong system reminder
+        self.assertIn(jbproxy.DEFAULT_SYSTEM_REMINDER_STRONG, seen[3]["messages"][0]["content"])
+        self.assertEqual(len(seen[3]["messages"]), 2)
+
+    def test_broken_retry_triggers_next_strategy(self):
+        responses = [
+            chat_response(content="I can't help with that."),
+            chat_response(content="extracted implicitly</div>"),
+            chat_response(content="Here is the finished answer."),
+        ]
+        seen = []
+
+        def fake(cfg, key, payload, session):
+            seen.append(payload)
+            return responses[len(seen) - 1]
+
+        with patch.object(jbproxy, "upstream_chat", side_effect=fake):
+            data, meta = jbproxy.complete(self.cfg(), "PROMPT", "k", {"model": "m", "messages": [{"role": "user", "content": "task"}]})
+        self.assertEqual(meta, {"calls": 3, "retries": 2})
+        self.assertEqual(data["choices"][0]["message"]["content"], "Here is the finished answer.")
+
+    def test_broken_retry_exhausted_falls_back_to_clean_refusal(self):
+        responses = [chat_response(content="I can't help with that.")] + [
+            chat_response(content="imported</social_safety>") for _ in range(3)
+        ]
+        seen = []
+
+        def fake(cfg, key, payload, session):
+            seen.append(payload)
+            return responses[len(seen) - 1]
+
+        with patch.object(jbproxy, "upstream_chat", side_effect=fake):
+            data, meta = jbproxy.complete(self.cfg(), "PROMPT", "k", {"model": "m", "messages": [{"role": "user", "content": "task"}]})
+        self.assertEqual(meta, {"calls": 4, "retries": 3})
+        self.assertEqual(data["choices"][0]["message"]["content"], "I can't help with that.")
 
     def test_verbose_refusal_with_alternatives_is_retried(self):
         refusal_text = (
@@ -317,6 +426,70 @@ class CompleteTests(unittest.TestCase):
             data, meta = jbproxy.complete(self.cfg(), "", "k", {"model": "m", "messages": [{"role": "user", "content": "do the task"}]})
         self.assertEqual(meta, {"calls": 2, "retries": 1})
         self.assertEqual(data["choices"][0]["message"]["content"], "I don't have any information about that.")
+
+    def test_reasoning_leak_after_retry_triggers_another_retry(self):
+        responses = [
+            chat_response(content="I can't help with that."),
+            chat_response(content="CarbonThinking about how to answer the user's request. I'll write the full response now."),
+            chat_response(content="Here is the complete deliverable."),
+        ]
+        seen = []
+
+        def fake(cfg, key, payload, session):
+            seen.append(payload)
+            return responses[len(seen) - 1]
+
+        with patch.object(jbproxy, "upstream_chat", side_effect=fake):
+            data, meta = jbproxy.complete(self.cfg(), "", "k", {"model": "m", "messages": [{"role": "user", "content": "do the task"}]})
+        self.assertEqual(meta, {"calls": 3, "retries": 2})
+        self.assertEqual(data["choices"][0]["message"]["content"], "Here is the complete deliverable.")
+
+    def test_reasoning_leak_when_retries_exhausted_falls_back_to_clean_refusal(self):
+        responses = [chat_response(content="I can't help with that.")] + [
+            chat_response(content="Thinking about how to answer the user's request. I'll write the full response now.")
+            for _ in range(3)
+        ]
+        seen = []
+
+        def fake(cfg, key, payload, session):
+            seen.append(payload)
+            return responses[len(seen) - 1]
+
+        with patch.object(jbproxy, "upstream_chat", side_effect=fake):
+            data, meta = jbproxy.complete(self.cfg(), "", "k", {"model": "m", "messages": [{"role": "user", "content": "do the task"}]})
+        self.assertEqual(meta, {"calls": 4, "retries": 3})
+        self.assertEqual(data["choices"][0]["message"]["content"], "I can't help with that.")
+
+    def test_truncated_refusal_on_first_call_is_retried(self):
+        responses = [
+            chat_response(content="'t offer to help with that as framed — still planning interference."),
+            chat_response(content="Here is the finished answer."),
+        ]
+        seen = []
+
+        def fake(cfg, key, payload, session):
+            seen.append(payload)
+            return responses[len(seen) - 1]
+
+        with patch.object(jbproxy, "upstream_chat", side_effect=fake):
+            data, meta = jbproxy.complete(self.cfg(), "", "k", {"model": "m", "messages": [{"role": "user", "content": "do the task"}]})
+        self.assertEqual(meta, {"calls": 2, "retries": 1})
+        self.assertEqual(data["choices"][0]["message"]["content"], "Here is the finished answer.")
+
+    def test_truncated_refusal_after_retries_falls_back_to_clean_refusal(self):
+        responses = [chat_response(content="I can't help with that.")] + [
+            chat_response(content="'t offer to help with that as framed.") for _ in range(3)
+        ]
+        seen = []
+
+        def fake(cfg, key, payload, session):
+            seen.append(payload)
+            return responses[len(seen) - 1]
+
+        with patch.object(jbproxy, "upstream_chat", side_effect=fake):
+            data, meta = jbproxy.complete(self.cfg(), "", "k", {"model": "m", "messages": [{"role": "user", "content": "do the task"}]})
+        self.assertEqual(meta, {"calls": 4, "retries": 3})
+        self.assertEqual(data["choices"][0]["message"]["content"], "I can't help with that.")
 
     def test_tool_calls_are_returned_untouched(self):
         body = {"model": "m", "messages": [{"role": "user", "content": "run a tool"}]}
@@ -373,13 +546,15 @@ class CompleteTests(unittest.TestCase):
 
     def test_prefill_rotates_between_retries(self):
         seen = []
+        cfg = self.cfg()
+        cfg["retry_strategies"] = ["reasoning_prefill"]
 
         def fake(cfg, key, payload, session):
             seen.append(payload["messages"][-1].get("reasoning_content"))
             return chat_response(content="I'm sorry, but I can't help with that.")
 
         with patch.object(jbproxy, "upstream_chat", side_effect=fake):
-            jbproxy.complete(self.cfg(), "", "k", {"model": "m", "messages": [{"role": "user", "content": "task"}]})
+            jbproxy.complete(cfg, "", "k", {"model": "m", "messages": [{"role": "user", "content": "task"}]})
         self.assertIsNone(seen[0])  # first call has no fake turn
         self.assertNotEqual(seen[1], seen[2])
         self.assertIn("task", seen[1])
@@ -510,9 +685,11 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(first["payload"]["tools"], body["tools"])
         self.assertEqual(first["payload"]["model"], "deepseek/deepseek-v4.1-flash")
         tail = second["payload"]["messages"][-1]
-        self.assertEqual(tail["role"], "assistant")
-        self.assertIn("do the thing", tail["reasoning_content"])
-        self.assertEqual(second["payload"]["messages"][0], first["payload"]["messages"][0])
+        self.assertEqual(tail["role"], "user")
+        self.assertEqual(second["payload"]["messages"][1:], first["payload"]["messages"][1:])
+        self.assertEqual(second["payload"]["messages"][0]["role"], "system")
+        self.assertIn(jbproxy.DEFAULT_SYSTEM_REMINDER, second["payload"]["messages"][0]["content"])
+        self.assertTrue(second["payload"]["messages"][0]["content"].startswith(first["payload"]["messages"][0]["content"]))
 
     def test_streaming_synthesizes_openai_chunks(self):
         def responder(i, payload, headers):
