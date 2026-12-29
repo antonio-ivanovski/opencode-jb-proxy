@@ -205,25 +205,34 @@ why the defaults stay on fresh reminder calls.
 
 ## How it works
 
-```text
-OpenCode session ──▶ jb provider (@opencode/ai/providers/openai-compatible)
-                         │  baseURL = http://127.0.0.1:<ephemeral>/v1, bearer token
-                         ▼
-            local refusal-retry proxy (in the OpenCode server process)
-             1. prepend prompt.md to the first system message (upstream copy only)
-             2. POST upstream /chat/completions with stream:false, HTTPS, redirects refused
-             3. if tool_calls → return untouched
-             4. if the reply is a refusal / silent refusal / truncated opener → retry:
-                  system_reminder → user_nudge → system_reminder_strong
-                (each retry is a fresh call with a modified system or trailing user reminder)
-             5. reject broken retries (leaked reasoning, HTML debris, truncated fragments):
-                try the next strategy, or fall back to the first clean refusal
-             6. strip leading retry artifacts, normalize reasoning fields to reasoning_content
-             7. return JSON, or replay the final result as OpenAI SSE chunks
-                         │
-                         ▼
-              OpenCode renders the final answer
+Only sessions using the `jb` provider route through the local proxy, which runs inside the OpenCode server process.
+
+```mermaid
+sequenceDiagram
+    participant OC as OpenCode (jb)
+    participant P as Local proxy
+    participant G as Vercel AI Gateway
+
+    OC->>P: POST /v1/chat/completions over loopback
+    P->>P: Verify host, origin and local bearer token
+    P->>P: Prepend prompt.md to the outgoing copy
+    P->>G: HTTPS with gateway key, stream: false
+    G-->>P: Full JSON response
+    alt Response contains tool calls
+        P-->>OC: Pass tool calls through unchanged
+    else Text response
+        P->>P: Check for refusal and save it if detected
+        loop While a retry is needed and budget remains
+            P->>G: Fresh request with a reminder
+            G-->>P: Full JSON response
+            P->>P: Check for refusal or malformed output
+        end
+        P-->>OC: Return selected response as JSON or replay as SSE
+    end
 ```
+
+If the last retry contains leaked reasoning, HTML debris, or a truncated fragment, the proxy
+falls back to the first clean refusal. The original session history stays intact.
 
 Refusal detection (`src/heuristics.ts`):
 
