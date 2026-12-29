@@ -1,0 +1,34 @@
+// Example OpenCode V2 provider entry for opencode-jb-proxy.
+// Merge this object into the "providers" map in ~/.config/opencode/opencode.jsonc.
+// Adjust modelID / limits / effort levels to the model you configured upstream.
+{
+  "jb-vercel": {
+    "name": "JB Proxy (Vercel DeepSeek)",
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": {
+      "baseURL": "http://127.0.0.1:8790/v1",
+      // The proxy requires Bearer <token>; {file:...} reads the 0600 file created by install.sh.
+      "apiKey": "{file:~/.local/share/opencode-jb-proxy/token}",
+      // The proxy buffers each response (so retries are invisible), so allow generous timeouts.
+      "headerTimeout": 900000,
+      "chunkTimeout": 900000,
+    },
+    "models": {
+      "deepseek-v4.1-flash-jb": {
+        "name": "DeepSeek V4.1 Flash (JB retry)",
+        "modelID": "deepseek/deepseek-v4.1-flash",
+        "capabilities": {
+          "tools": true,
+          "reasoning": {
+            "supported": true,
+            "effort": ["none", "low", "high", "max"],
+          },
+          "input": ["text", "image"],
+          "output": ["text"],
+        },
+        "limit": { "context": 1048576, "output": 32768 },
+        "compatibility": { "reasoningField": "reasoning_content" },
+      },
+    },
+  },
+}

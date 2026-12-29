@@ -1,0 +1,28 @@
+# Local runtime and secrets
+config.json
+config.*.json
+!config.example.json
+config.toml
+token
+upstream.key
+*.key
+*.pem
+*.log
+proxy.log
+*.pid
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+
+# Local trials and benchmark data
+bench-data/
+trial-*/
+.opencode/
